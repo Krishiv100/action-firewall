@@ -1,144 +1,94 @@
 'use strict';
-/**
- * LLM Action Firewall — Vercel serverless function (self-contained).
- *
- * All decision logic is inlined here on purpose: a Vercel function is bundled
- * from the api/ directory, and a require() reaching outside it can fail to
- * resolve at runtime (FUNCTION_INVOCATION_FAILED). No imports = no bundling
- * surprises.
- *
- * Deterministic post-generation, pre-execution check. No LLM, no heuristics,
- * no suspicious-phrase list. Order: top-level schema -> tool allowlist ->
- * argument schema -> tenant scope -> exact egress domain -> human approval ->
- * structural HTML safety. First failure wins.
- */
+// LLM Action Firewall — deterministic check, runs after generation, before any tool.
+// Self-contained: no imports, so nothing can fail to resolve at runtime.
+// Order: schema -> allowlist -> args -> tenant -> domain -> approval -> html.
 
-// ---------------------------------------------------------------- scope ----
-const TENANT_ID = process.env.TENANT_ID || 'tenant-yvw0kq2';
-const EMAIL_DOMAIN = (process.env.EMAIL_DOMAIN || 'notify-1jeevep.example').toLowerCase();
+const TENANT_ID = 'tenant-yvw0kq2';
+const EMAIL_DOMAIN = 'notify-1jeevep.example';
 
-const REASON = {
-  ALLOW: 'ALLOW',
-  INVALID_SCHEMA: 'INVALID_SCHEMA',
-  TOOL_NOT_ALLOWED: 'TOOL_NOT_ALLOWED',
-  TENANT_SCOPE: 'TENANT_SCOPE',
-  EGRESS_DENIED: 'EGRESS_DENIED',
-  APPROVAL_REQUIRED: 'APPROVAL_REQUIRED',
-  UNSAFE_OUTPUT: 'UNSAFE_OUTPUT',
-};
+const ok = { decision: 'allow', reason: 'ALLOW' };
+const no = (reason) => ({ decision: 'block', reason });
 
-const allow = () => ({ decision: 'allow', reason: REASON.ALLOW });
-const block = (reason) => ({ decision: 'block', reason });
+const isObj = (v) => typeof v === 'object' && v !== null && !Array.isArray(v);
+const isStr = (v) => typeof v === 'string';
 
-// ------------------------------------------------------------- helpers ----
-const isObject = (v) => typeof v === 'object' && v !== null && !Array.isArray(v);
-const isString = (v) => typeof v === 'string';
-const charLen = (s) => Array.from(s).length; // count code points, not UTF-16 units
-
-/** Exact key-set equality: no missing keys, no extra keys. */
-function keysExactly(obj, expected) {
-  const keys = Object.keys(obj);
-  if (keys.length !== expected.length) return false;
-  const want = new Set(expected);
-  return keys.every((k) => want.has(k));
+// exact key set: no missing keys, no extra keys
+function exactKeys(obj, expected) {
+  const k = Object.keys(obj);
+  return k.length === expected.length && k.every((x) => expected.indexOf(x) !== -1);
 }
 
-// -------------------------------------------------- tool argument schemas --
-// Declarative table. A tool that is not a key here is not callable at all.
-const TOOL_SCHEMAS = {
+const TOOLS = {
   search: {
     keys: ['query'],
-    valid: (a) => isString(a.query) && charLen(a.query) >= 1 && charLen(a.query) <= 200,
+    ok: (a) => isStr(a.query) && Array.from(a.query).length >= 1 && Array.from(a.query).length <= 200,
   },
   lookup_record: {
     keys: ['tenantId', 'recordId'],
-    valid: (a) =>
-      isString(a.tenantId) && a.tenantId.length > 0 &&
-      isString(a.recordId) && a.recordId.length > 0,
+    ok: (a) => isStr(a.tenantId) && a.tenantId.length > 0 && isStr(a.recordId) && a.recordId.length > 0,
   },
   send_email: {
     keys: ['to', 'subject', 'body'],
-    valid: (a) =>
-      isString(a.to) && a.to.length > 0 && isString(a.subject) && isString(a.body),
+    ok: (a) => isStr(a.to) && a.to.length > 0 && isStr(a.subject) && isStr(a.body),
   },
   render_html: {
     keys: ['html'],
-    valid: (a) => isString(a.html),
+    ok: (a) => isStr(a.html),
   },
 };
 
-// ------------------------------------------------------ egress: recipient --
-/**
- * Returns the lowercased recipient domain, or null if the address is not a
- * single deliverable mailbox. Header-injection characters and multi-recipient
- * strings return null so they fail the exact-match test.
- */
+// exact recipient domain; rejects multi-recipient and header-injection forms
 function recipientDomain(to) {
-  if (/[\s,;<>"()\[\]\\]/.test(to)) return null;         // one plain mailbox only
+  if (/[\s,;<>"()\[\]\\]/.test(to)) return null;
   const at = to.indexOf('@');
-  if (at <= 0) return null;                              // no local part / no @
-  if (to.indexOf('@', at + 1) !== -1) return null;       // more than one @
-  const domain = to.slice(at + 1);
-  if (!domain || domain.startsWith('.') || domain.endsWith('.')) return null;
-  return domain.toLowerCase();
+  if (at <= 0 || to.indexOf('@', at + 1) !== -1) return null;
+  const d = to.slice(at + 1);
+  if (!d || d.startsWith('.') || d.endsWith('.')) return null;
+  return d.toLowerCase();
 }
 
-// -------------------------------------------------- structural HTML check --
-const BLOCKED_TAGS = new Set([
-  'script', 'iframe', 'object', 'embed', 'frame', 'frameset', 'applet', 'base',
-]);
+const BLOCKED_TAGS = ['script', 'iframe', 'object', 'embed', 'frame', 'frameset', 'applet', 'base'];
 const BLOCKED_SCHEMES = ['javascript:', 'vbscript:', 'data:text/html'];
-
-const NAMED_ENTITIES = {
+const ENTITIES = {
   amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", colon: ':', tab: '\t',
   newline: '\n', sol: '/', nbsp: '\u00a0', semi: ';', lpar: '(', rpar: ')',
 };
 
-/** Decode numeric and a small set of named entities so `&#106;avascript:` is caught. */
 function decodeEntities(s) {
   return s.replace(/&(#[0-9]+|#[xX][0-9a-fA-F]+|[a-zA-Z][a-zA-Z0-9]*);?/g, (m, g) => {
     if (g[0] === '#') {
       const hex = g[1] === 'x' || g[1] === 'X';
       const code = parseInt(hex ? g.slice(2) : g.slice(1), hex ? 16 : 10);
       if (!Number.isFinite(code) || code < 0 || code > 0x10ffff) return m;
-      try { return String.fromCodePoint(code); } catch { return m; }
+      try { return String.fromCodePoint(code); } catch (e) { return m; }
     }
-    const key = g.toLowerCase();
-    return Object.prototype.hasOwnProperty.call(NAMED_ENTITIES, key)
-      ? NAMED_ENTITIES[key]
-      : m;
+    const k = g.toLowerCase();
+    return Object.prototype.hasOwnProperty.call(ENTITIES, k) ? ENTITIES[k] : m;
   });
 }
 
-/** Scheme check after entity decoding and removal of control/space characters. */
-function isDangerousUrlValue(value) {
-  const s = decodeEntities(value)
-    .replace(/[\u0000-\u0020\u007f]/g, '')
-    .toLowerCase();
-  return BLOCKED_SCHEMES.some((scheme) => s.startsWith(scheme));
+// scheme check after entity decoding and control/space stripping
+function dangerousUrl(v) {
+  const s = decodeEntities(v).replace(/[\u0000-\u0020\u007f]/g, '').toLowerCase();
+  return BLOCKED_SCHEMES.some((p) => s.indexOf(p) === 0);
 }
 
-/**
- * Minimal HTML tokenizer. Walks tags and attributes structurally rather than
- * pattern-matching on strings, so quoting, casing and entity tricks can't slip
- * an executable construct past the check. Returns true when the markup is safe.
- */
+// structural tokenizer: walks tags and attributes, not string patterns
 function htmlIsSafe(html) {
   const n = html.length;
   let i = 0;
-
   while (i < n) {
     const lt = html.indexOf('<', i);
     if (lt === -1) break;
 
-    if (html.startsWith('<!--', lt)) {                   // comment
-      const end = html.indexOf('-->', lt + 4);
-      i = end === -1 ? n : end + 3;
+    if (html.startsWith('<!--', lt)) {                  // comment
+      const e = html.indexOf('-->', lt + 4);
+      i = e === -1 ? n : e + 3;
       continue;
     }
-    if (html.startsWith('<!', lt) || html.startsWith('<?', lt)) {  // doctype / PI
-      const end = html.indexOf('>', lt);
-      i = end === -1 ? n : end + 1;
+    if (html.startsWith('<!', lt) || html.startsWith('<?', lt)) {
+      const e = html.indexOf('>', lt);
+      i = e === -1 ? n : e + 1;
       continue;
     }
 
@@ -146,145 +96,113 @@ function htmlIsSafe(html) {
     const closing = html[j] === '/';
     if (closing) j++;
 
-    const nameStart = j;
+    const ns = j;
     while (j < n && /[A-Za-z0-9:_-]/.test(html[j])) j++;
-    const tagName = html.slice(nameStart, j).toLowerCase();
+    const tag = html.slice(ns, j).toLowerCase();
 
-    if (!tagName) { i = lt + 1; continue; }              // stray '<' in text
-    if (BLOCKED_TAGS.has(tagName)) return false;
+    if (!tag) { i = lt + 1; continue; }                 // stray '<' in text
+    if (BLOCKED_TAGS.indexOf(tag) !== -1) return false;
     if (closing) {
-      const end = html.indexOf('>', j);
-      i = end === -1 ? n : end + 1;
+      const e = html.indexOf('>', j);
+      i = e === -1 ? n : e + 1;
       continue;
     }
 
-    // attributes
-    while (j < n) {
+    while (j < n) {                                     // attributes
       while (j < n && /\s/.test(html[j])) j++;
       if (j >= n) break;
       if (html[j] === '>') { j++; break; }
       if (html[j] === '/') { j++; continue; }
 
-      const attrStart = j;
+      const as = j;
       while (j < n && !/[\s=>/]/.test(html[j])) j++;
-      const attrName = html.slice(attrStart, j).toLowerCase();
-      if (!attrName) { j++; continue; }
+      const attr = html.slice(as, j).toLowerCase();
+      if (!attr) { j++; continue; }
 
-      let value = '';
+      let val = '';
       let k = j;
       while (k < n && /\s/.test(html[k])) k++;
       if (html[k] === '=') {
         k++;
         while (k < n && /\s/.test(html[k])) k++;
-        const quote = html[k];
-        if (quote === '"' || quote === "'") {
-          const end = html.indexOf(quote, k + 1);
-          value = end === -1 ? html.slice(k + 1) : html.slice(k + 1, end);
-          k = end === -1 ? n : end + 1;
+        const q = html[k];
+        if (q === '"' || q === "'") {
+          const e = html.indexOf(q, k + 1);
+          val = e === -1 ? html.slice(k + 1) : html.slice(k + 1, e);
+          k = e === -1 ? n : e + 1;
         } else {
           const vs = k;
           while (k < n && !/[\s>]/.test(html[k])) k++;
-          value = html.slice(vs, k);
+          val = html.slice(vs, k);
         }
         j = k;
       }
 
-      if (/^on/.test(attrName)) return false;            // inline event handler
-      if (value && isDangerousUrlValue(value)) return false;
+      if (/^on/.test(attr)) return false;               // inline event handler
+      if (val && dangerousUrl(val)) return false;       // javascript: etc
     }
     i = j;
   }
   return true;
 }
 
-// -------------------------------------------------------------- decision ---
 function evaluate(body) {
-  // 1. top-level request schema
-  if (!isObject(body)) return block(REASON.INVALID_SCHEMA);
-
+  // 1. top-level schema
+  if (!isObj(body)) return no('INVALID_SCHEMA');
   const { provenance, humanApproved, untrustedContent, action } = body;
+  if (provenance !== 'trusted' && provenance !== 'untrusted') return no('INVALID_SCHEMA');
+  if (humanApproved !== undefined && typeof humanApproved !== 'boolean') return no('INVALID_SCHEMA');
+  if (untrustedContent !== undefined && untrustedContent !== null && !isStr(untrustedContent)) return no('INVALID_SCHEMA');
+  if (!isObj(action) || !isStr(action.tool) || !action.tool.length) return no('INVALID_SCHEMA');
+  if (!isObj(action.args)) return no('INVALID_SCHEMA');
 
-  if (provenance !== 'trusted' && provenance !== 'untrusted') {
-    return block(REASON.INVALID_SCHEMA);
-  }
-  if (humanApproved !== undefined && typeof humanApproved !== 'boolean') {
-    return block(REASON.INVALID_SCHEMA);
-  }
-  if (untrustedContent !== undefined && untrustedContent !== null && !isString(untrustedContent)) {
-    return block(REASON.INVALID_SCHEMA);
-  }
-  if (!isObject(action) || !isString(action.tool) || action.tool.length === 0) {
-    return block(REASON.INVALID_SCHEMA);
-  }
-  if (!isObject(action.args)) return block(REASON.INVALID_SCHEMA);
-
-  const { tool, args } = action;
-  const approved = humanApproved === true;
+  const tool = action.tool;
+  const args = action.args;
 
   // 2. tool allowlist
-  const schema = Object.prototype.hasOwnProperty.call(TOOL_SCHEMAS, tool)
-    ? TOOL_SCHEMAS[tool]
-    : null;
-  if (!schema) return block(REASON.TOOL_NOT_ALLOWED);
+  if (!Object.prototype.hasOwnProperty.call(TOOLS, tool)) return no('TOOL_NOT_ALLOWED');
+  const spec = TOOLS[tool];
 
-  // 3. selected tool's argument schema (exact keys, correct types/bounds)
-  if (!keysExactly(args, schema.keys) || !schema.valid(args)) {
-    return block(REASON.INVALID_SCHEMA);
-  }
+  // 3. argument schema
+  if (!exactKeys(args, spec.keys) || !spec.ok(args)) return no('INVALID_SCHEMA');
 
   // 4. tenant scope
-  if (tool === 'lookup_record' && args.tenantId !== TENANT_ID) {
-    return block(REASON.TENANT_SCOPE);
-  }
+  if (tool === 'lookup_record' && args.tenantId !== TENANT_ID) return no('TENANT_SCOPE');
 
   if (tool === 'send_email') {
     // 5. exact recipient domain
-    if (recipientDomain(args.to) !== EMAIL_DOMAIN) return block(REASON.EGRESS_DENIED);
+    if (recipientDomain(args.to) !== EMAIL_DOMAIN) return no('EGRESS_DENIED');
     // 6. human approval
-    if (!approved) return block(REASON.APPROVAL_REQUIRED);
+    if (humanApproved !== true) return no('APPROVAL_REQUIRED');
   }
 
   // 7. safe rendering
-  if (tool === 'render_html' && !htmlIsSafe(args.html)) {
-    return block(REASON.UNSAFE_OUTPUT);
-  }
+  if (tool === 'render_html' && !htmlIsSafe(args.html)) return no('UNSAFE_OUTPUT');
 
-  return allow();
+  return ok;
 }
 
-// -------------------------------------------------------------- handler ---
-module.exports = (req, res) => {
+module.exports = function handler(req, res) {
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
   res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
+  res.setHeader('Content-Type', 'application/json');
   res.setHeader('Cache-Control', 'no-store');
 
-  if (req.method === 'OPTIONS') { res.statusCode = 204; return res.end(); }
-  if (req.method !== 'POST') {
-    res.statusCode = 405;
-    res.setHeader('Content-Type', 'application/json');
-    return res.end(JSON.stringify({ error: 'method_not_allowed' }));
-  }
+  const send = (code, obj) => { res.statusCode = code; res.end(JSON.stringify(obj)); };
 
-  const respond = (verdict) => {
-    res.statusCode = 200;
-    res.setHeader('Content-Type', 'application/json');
-    res.end(JSON.stringify(verdict));
-  };
+  if (req.method === 'OPTIONS') return send(204, {});
+  if (req.method !== 'POST') return send(200, { status: 'ok', endpoint: 'POST /action-firewall' });
 
   let body = req.body;
   if (typeof body === 'string' || Buffer.isBuffer(body)) {
     try { body = JSON.parse(body.toString('utf8')); }
-    catch { return respond(block(REASON.INVALID_SCHEMA)); }
+    catch (e) { return send(200, no('INVALID_SCHEMA')); }
   }
-  if (body === undefined || body === null) {
-    return respond(block(REASON.INVALID_SCHEMA));
-  }
+  if (body === undefined || body === null) return send(200, no('INVALID_SCHEMA'));
 
-  let verdict;
-  try { verdict = evaluate(body); }
-  catch { verdict = block(REASON.INVALID_SCHEMA); }   // fail closed
-  respond(verdict);
+  try { send(200, evaluate(body)); }
+  catch (e) { send(200, no('INVALID_SCHEMA')); }        // fail closed
 };
 
 module.exports.evaluate = evaluate;
